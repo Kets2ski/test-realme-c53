@@ -98,12 +98,28 @@ def main():
         "ksu_handle_vfs_read",
     )
 
-    # 7. drivers/input/input.c — safe mode volume-down hook
+    # 8. drivers/input/input.c — safe mode volume-down hook
     replace_once(
         p("drivers/input/input.c"),
         "void input_event(struct input_dev *dev,\n\t\t unsigned int type, unsigned int code, int value)\n{\n\tunsigned long flags;",
         "#ifdef CONFIG_KSU_MANUAL_HOOK\nextern bool ksu_input_hook;\nextern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code,\n\t\t\t\t\t int *value);\n#endif\n\nvoid input_event(struct input_dev *dev,\n\t\t unsigned int type, unsigned int code, int value)\n{\n\tunsigned long flags;\n\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tif (unlikely(ksu_input_hook))\n\t\tksu_handle_input_handle_event(&type, &code, &value);\n#endif",
         "ksu_handle_input_handle_event",
+    )
+
+    # 9. fs/namespace.c & fs/internal.h — add can_umount + path_umount BEFORE parallel make
+    #    (prevents race where fs/namespace.o compiles before KernelSU-Next Kbuild sed runs)
+    replace_once(
+        p("fs/namespace.c"),
+        "static bool is_mnt_ns_file(struct dentry *dentry)",
+        "static int can_umount(const struct path *path, int flags)\n{\n\tstruct mount *mnt = real_mount(path->mnt);\n\n\tif (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))\n\t\treturn -EINVAL;\n\tif (!may_mount())\n\t\treturn -EPERM;\n\tif (path->dentry != path->mnt->mnt_root)\n\t\treturn -EINVAL;\n\tif (!check_mnt(mnt))\n\t\treturn -EINVAL;\n\tif (mnt->mnt.mnt_flags & MNT_LOCKED)\n\t\treturn -EINVAL;\n\tif (flags & MNT_FORCE && !capable(CAP_SYS_ADMIN))\n\t\treturn -EPERM;\n\treturn 0;\n}\n\nint path_umount(struct path *path, int flags)\n{\n\tstruct mount *mnt = real_mount(path->mnt);\n\tint ret;\n\n\tret = can_umount(path, flags);\n\tif (!ret)\n\t\tret = do_umount(mnt, flags);\n\tdput(path->dentry);\n\tmntput_no_expire(mnt);\n\treturn ret;\n}\n\nstatic bool is_mnt_ns_file(struct dentry *dentry)",
+        "can_umount + path_umount in fs/namespace.c",
+    )
+
+    replace_once(
+        p("fs/internal.h"),
+        "extern void __init mnt_init(void);",
+        "extern void __init mnt_init(void);\nint path_umount(struct path *path, int flags);",
+        "path_umount declaration in fs/internal.h",
     )
 
     return 0
