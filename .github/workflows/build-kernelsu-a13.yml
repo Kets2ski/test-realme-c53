@@ -1,0 +1,188 @@
+name: Build KernelSU-Next A13 (5.4.254) Boot
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Setup swap space for LTO/CFI linking
+        run: |
+          sudo fallocate -l 8G /mnt/swapfile || sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=8192
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git curl lz4 gcc-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu bc libelf-dev build-essential \
+            bison flex libssl-dev zip cpio python3 rsync
+
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Download AOSP clang r416183b (12.0.5, matches stock CC_VERSION_TEXT)
+        run: |
+          curl -L --retry 3 -o clang.tar.gz \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz"
+          mkdir -p toolchain
+          tar -xzf clang.tar.gz -C toolchain
+          CLANG_BIN="$(dirname "$(find toolchain -type f -name clang -path '*bin/clang' | head -1)")"
+          echo "CLANG_BIN=$CLANG_BIN"
+          echo "$PWD/$CLANG_BIN" >> "$GITHUB_PATH"
+          "$CLANG_BIN/clang" --version | head -1
+          "$CLANG_BIN/ld.lld" --version | head -1
+
+      - name: Clone realme 5.4.254 GPL kernel source
+        run: |
+          git clone --depth 1 -b master \
+            https://github.com/realme-kernel-opensource/realme_C51_C53_Note50_C60_C51_N53-AndroidU-kernel-source.git kernel_source
+          cd kernel_source
+          grep -E '^VERSION|^PATCHLEVEL|^SUBLEVEL|^EXTRAVERSION' Makefile
+
+      - name: Apply manual hooks and vendor build fixes
+        run: |
+          python3 repo/scripts/apply_ksu_manual_hooks.py kernel_source
+
+      - name: Add KernelSU-Next (legacy branch, built-in with git metadata)
+        run: |
+          cd kernel_source
+          git clone -b legacy https://github.com/KernelSU-Next/KernelSU-Next.git
+          ln -sf ../KernelSU-Next/kernel drivers/kernelsu
+          grep -q 'kernelsu' drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig || \
+            sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+      - name: Configure kernel (base = extracted A13 5.4.254 config)
+        run: |
+          cd kernel_source
+          cp ../repo/release/build/config_a13_5.4.254 .config
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
+            READELF=llvm-readelf STRIP=llvm-strip \
+            CLANG_TRIPLE=aarch64-linux-gnu- LLVM_IAS=1 \
+            LOCALVERSION="" olddefconfig
+
+          # Reproduce exact A13 device UTS_RELEASE: 5.4.254-android12-9-gb10a25caafa5-ab1063
+          scripts/config --set-str LOCALVERSION "-android12-9-gb10a25caafa5-ab1063"
+          scripts/config --disable LOCALVERSION_AUTO
+
+          # Disable forced module signature check while keeping MODVERSIONS + CFI_CLANG
+          # so stock signed vendor .ko modules (mali/wifi/bt) still load cleanly.
+          scripts/config --disable MODULE_SIG
+          scripts/config --disable MODULE_SIG_FORCE
+          scripts/config --disable MODULE_SIG_ALL
+
+          # Use ThinLTO + CFI_CLANG (exports __cfi_slowpath needed by vendor modules,
+          # without exhausting CI memory like Full LTO).
+          scripts/config --enable LTO_CLANG
+          scripts/config --enable THINLTO
+          scripts/config --enable CFI_CLANG
+          scripts/config --enable CFI_CLANG_SHADOW
+          scripts/config --disable CFI_PERMISSIVE
+          scripts/config --disable DEBUG_INFO
+
+          # Enable KernelSU-Next built-in with manual hooks
+          scripts/config --enable KSU
+          scripts/config --enable KSU_MANUAL_HOOK
+          scripts/config --disable KSU_KPROBES_HOOK
+          scripts/config --disable KSU_SYSCALL_TABLE_HOOK
+
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
+            READELF=llvm-readelf STRIP=llvm-strip \
+            CLANG_TRIPLE=aarch64-linux-gnu- LLVM_IAS=1 \
+            LOCALVERSION="" olddefconfig
+
+      - name: Verify config
+        run: |
+          cd kernel_source
+          grep -E '^CONFIG_LOCALVERSION=|^CONFIG_LOCALVERSION_AUTO|^CONFIG_KSU=|^CONFIG_KSU_MANUAL_HOOK=|^CONFIG_MODULE_SIG|^CONFIG_LTO|^CONFIG_THINLTO|^CONFIG_CFI_CLANG' .config || true
+          grep -q '^CONFIG_KSU=y$' .config || { echo "FAIL: CONFIG_KSU != y"; exit 1; }
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y$' .config || { echo "FAIL: CONFIG_KSU_MANUAL_HOOK != y"; exit 1; }
+          grep -q '^CONFIG_CFI_CLANG=y$' .config || { echo "FAIL: CONFIG_CFI_CLANG != y"; exit 1; }
+          grep -q '^CONFIG_LOCALVERSION="-android12-9-gb10a25caafa5-ab1063"$' .config \
+            || { echo "FAIL: CONFIG_LOCALVERSION mismatch"; exit 1; }
+          ! grep -q '^CONFIG_MODULE_SIG_FORCE=y$' .config || { echo "FAIL: MODULE_SIG_FORCE still y"; exit 1; }
+
+      - name: Build kernel Image
+        run: |
+          cd kernel_source
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
+            READELF=llvm-readelf STRIP=llvm-strip \
+            CLANG_TRIPLE=aarch64-linux-gnu- LLVM_IAS=1 \
+            LOCALVERSION="" \
+            KCFLAGS="-Wno-error=implicit-int -Wno-implicit-int" \
+            -j$(nproc) Image
+        timeout-minutes: 60
+
+      - name: Verify UTS_RELEASE and required symbols
+        run: |
+          cd kernel_source
+          cat include/generated/utsrelease.h
+          grep -q '"5.4.254-android12-9-gb10a25caafa5-ab1063"' include/generated/utsrelease.h \
+            || { echo "FAIL: vermagic mismatch"; exit 1; }
+          llvm-nm vmlinux | grep -E ' (__cfi_slowpath|kernelsu_init|ksu_handle_sys_reboot)$'
+          llvm-nm vmlinux | grep -q ' __cfi_slowpath$' || { echo "FAIL: missing __cfi_slowpath"; exit 1; }
+          llvm-nm vmlinux | grep -q ' kernelsu_init$' || { echo "FAIL: missing kernelsu_init"; exit 1; }
+          ls -lh arch/arm64/boot/Image
+
+      - name: Repack A13 boot image
+        run: |
+          python3 repo/release/build/make_boot.py \
+            --kernel kernel_source/arch/arm64/boot/Image \
+            --header repo/release/build/stock_a13_header.bin \
+            --ramdisk repo/release/build/stock_a13_ramdisk.lz4 \
+            --size 67108864 \
+            -o kernelsu_patched_boot.img
+
+      - name: Package release
+        run: |
+          mkdir -p staging/apk
+          cp kernelsu_patched_boot.img staging/
+          cp kernel_source/arch/arm64/boot/Image staging/kernel_Image.bin
+          cp repo/release/build/flash.bat staging/
+          cp repo/release/build/flash.sh staging/
+          APK_URL="$(curl -sL https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/latest \
+            | python3 -c "import sys, json; d=json.load(sys.stdin); print(next((a['browser_download_url'] for a in d.get('assets', []) if a['name'].endswith('-release.apk') and 'spoofed' not in a['name']), ''))")"
+          if [ -n "$APK_URL" ]; then
+            echo "Downloading Manager APK: $APK_URL"
+            curl -L --retry 3 -o staging/apk/KernelSU_Next.apk "$APK_URL"
+          elif [ -d repo/tools/apk ]; then
+            cp -r repo/tools/apk/* staging/apk/
+          fi
+          printf '%s\n' \
+            'Realme C53 (RMX3760) Android 13 KernelSU-Next Built-in' \
+            '' \
+            'Kernel: 5.4.254-android12-9-gb10a25caafa5-ab1063' \
+            'KSU: KernelSU-Next legacy branch (built-in, CONFIG_KSU=y, CONFIG_KSU_MANUAL_HOOK=y)' \
+            '' \
+            'TEST DULU SEBELUM FLASH PERMANEN:' \
+            '  adb reboot bootloader' \
+            '  fastboot boot kernelsu_patched_boot.img' \
+            '  # Jika boot normal, layar/touch/WiFi jalan, dan KSU bekerja:' \
+            '  adb reboot bootloader' \
+            '  fastboot flash boot_a kernelsu_patched_boot.img' \
+            '  fastboot flash boot_b kernelsu_patched_boot.img' \
+            '  fastboot reboot' \
+            '  adb install apk/KernelSU_Next.apk' \
+            > staging/README.txt
+          cd staging
+          zip -r "../RMX3760_A13_KernelSU_Release.zip" ./*
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RMX3760_A13_KernelSU_Release
+          path: RMX3760_A13_KernelSU_Release.zip
